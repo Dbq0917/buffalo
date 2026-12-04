@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
+	"time"
 )
 
 type sse struct {
@@ -20,6 +22,15 @@ func (s *sse) Bytes() []byte {
 	return []byte(s.String())
 }
 
+// Event is a standards-compliant server-sent event.
+type Event struct {
+	ID      string
+	Type    string
+	Data    any
+	Retry   time.Duration
+	ResetID bool
+}
+
 // EventSource is designed to work with JavaScript EventSource objects.
 // see https://developer.mozilla.org/en-US/docs/Web/API/EventSource for
 // more details
@@ -30,7 +41,57 @@ type EventSource struct {
 
 func (es *EventSource) Write(t string, d any) error {
 	s := &sse{Type: t, Data: d}
-	_, err := es.w.Write(s.Bytes())
+	return es.write(s.Bytes())
+}
+
+// WriteEvent writes an Event using the SSE id, event, retry, and data fields.
+// ResetID writes an empty id field, which clears the browser's Last-Event-ID.
+func (es *EventSource) WriteEvent(event Event) error {
+	var b strings.Builder
+	if event.Retry > 0 {
+		fmt.Fprintf(&b, "retry: %d\n", event.Retry.Milliseconds())
+	}
+	if event.ResetID {
+		b.WriteString("id:\n")
+	} else if event.ID != "" {
+		fmt.Fprintf(&b, "id: %s\n", sseLine(event.ID))
+	}
+	if event.Type != "" {
+		fmt.Fprintf(&b, "event: %s\n", sseLine(event.Type))
+	}
+
+	data, err := json.Marshal(event.Data)
+	if err != nil {
+		return fmt.Errorf("marshal SSE data: %w", err)
+	}
+	fmt.Fprintf(&b, "data: %s\n\n", data)
+	return es.write([]byte(b.String()))
+}
+
+// WriteReset tells the page to discard its local stream state. The empty id
+// field also makes the next EventSource reconnect start without a stale ID.
+func (es *EventSource) WriteReset(data any) error {
+	return es.WriteEvent(Event{ResetID: true, Type: "reset", Data: data})
+}
+
+// Comment writes an SSE comment, useful for keep-alives.
+func (es *EventSource) Comment(text string) error {
+	var b strings.Builder
+	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		fmt.Fprintf(&b, ": %s\n", sseLine(line))
+	}
+	b.WriteByte('\n')
+	return es.write([]byte(b.String()))
+}
+
+func sseLine(value string) string {
+	value = strings.ReplaceAll(value, "\r", "")
+	value = strings.ReplaceAll(value, "\n", "")
+	return value
+}
+
+func (es *EventSource) write(p []byte) error {
+	_, err := es.w.Write(p)
 	if err != nil {
 		return err
 	}
